@@ -53,12 +53,17 @@ class TrainPipelineConfig(HubMixin):
     # Number of workers for the dataloader.
     num_workers: int = 4
     batch_size: int = 32
+    gradient_accumulation_steps: int = 1
     steps: int = 200_000
     eval_freq: int = 20_000
     log_freq: int = 200
     save_checkpoint: bool = True
+    save_final_params_only: bool = False
     # Checkpoint is saved every `save_freq` training iterations and after the last training step.
     save_freq: int = 20_000
+    freeze_pretrained_processor_stats: bool = False
+    source_sampler_manifest: Path | None = None
+    tokenizer_path: Path | None = None
     use_policy_training_preset: bool = True
     optimizer: OptimizerConfig | None = None
     scheduler: LRSchedulerConfig | None = None
@@ -98,6 +103,17 @@ class TrainPipelineConfig(HubMixin):
         if self.policy is None:
             raise ValueError(
                 "Policy is not configured. Please specify a pretrained policy with `--policy.path`."
+            )
+
+        if self.freeze_pretrained_processor_stats and self.policy.pretrained_path is None:
+            raise ValueError(
+                "freeze_pretrained_processor_stats requires a pretrained policy path"
+            )
+        if self.gradient_accumulation_steps <= 0:
+            raise ValueError("gradient_accumulation_steps must be positive")
+        if self.tokenizer_path is not None and not self.tokenizer_path.is_dir():
+            raise NotADirectoryError(
+                f"tokenizer_path must be a local directory: {self.tokenizer_path}"
             )
 
         if not self.job_name:

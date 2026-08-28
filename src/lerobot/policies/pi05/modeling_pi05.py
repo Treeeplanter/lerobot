@@ -15,6 +15,7 @@
 # limitations under the License.
 
 import builtins
+import json
 import logging
 import math
 from collections import deque
@@ -946,28 +947,56 @@ class PI05Policy(PreTrainedPolicy):
             # Try to load the pytorch_model.bin or model.safetensors file
             print(f"Loading model from: {pretrained_name_or_path}")
             try:
-                from transformers.utils import cached_file
-
-                # Try safetensors first
-                resolved_file = cached_file(
-                    pretrained_name_or_path,
-                    "model.safetensors",
-                    cache_dir=kwargs.get("cache_dir"),
-                    force_download=kwargs.get("force_download", False),
-                    resume_download=kwargs.get("resume_download"),
-                    proxies=kwargs.get("proxies"),
-                    use_auth_token=kwargs.get("use_auth_token"),
-                    revision=kwargs.get("revision"),
-                    local_files_only=kwargs.get("local_files_only", False),
-                )
                 from safetensors.torch import load_file
 
-                original_state_dict = load_file(resolved_file)
-                print("✓ Loaded state dict from model.safetensors")
+                local_path = Path(pretrained_name_or_path)
+                index_path = local_path / "model.safetensors.index.json"
+                if local_path.is_dir() and index_path.is_file():
+                    index = json.loads(index_path.read_text(encoding="utf-8"))
+                    weight_map = index.get("weight_map")
+                    if not isinstance(weight_map, dict) or not weight_map:
+                        raise ValueError("invalid or empty safetensors shard index")
+                    original_state_dict = {}
+                    for shard_name in sorted(set(map(str, weight_map.values()))):
+                        shard_path = local_path / shard_name
+                        if not shard_path.is_file():
+                            raise FileNotFoundError(
+                                f"checkpoint index references missing shard {shard_name}"
+                            )
+                        shard = load_file(str(shard_path))
+                        overlap = set(original_state_dict).intersection(shard)
+                        if overlap:
+                            raise ValueError(
+                                f"duplicate keys across checkpoint shards: {sorted(overlap)[:5]}"
+                            )
+                        original_state_dict.update(shard)
+                    expected_keys = set(map(str, weight_map))
+                    if set(original_state_dict) != expected_keys:
+                        raise ValueError("checkpoint shard contents differ from index")
+                    print(
+                        f"✓ Loaded state dict from {len(set(weight_map.values()))} "
+                        "indexed safetensors shards"
+                    )
+                else:
+                    from transformers.utils import cached_file
+
+                    resolved_file = cached_file(
+                        pretrained_name_or_path,
+                        "model.safetensors",
+                        cache_dir=kwargs.get("cache_dir"),
+                        force_download=kwargs.get("force_download", False),
+                        resume_download=kwargs.get("resume_download"),
+                        proxies=kwargs.get("proxies"),
+                        use_auth_token=kwargs.get("use_auth_token"),
+                        revision=kwargs.get("revision"),
+                        local_files_only=kwargs.get("local_files_only", False),
+                    )
+                    original_state_dict = load_file(resolved_file)
+                    print("✓ Loaded state dict from model.safetensors")
             except Exception as e:
-                print(f"Could not load state dict from remote files: {e}")
-                print("Returning model without loading pretrained weights")
-                return model
+                raise RuntimeError(
+                    f"Could not load PI0.5 state dict from {pretrained_name_or_path}: {e}"
+                ) from e
 
             # First, fix any key differences # see openpi `model.py, _fix_pytorch_state_dict_keys`
             fixed_state_dict = model._fix_pytorch_state_dict_keys(original_state_dict, model.config)
@@ -988,6 +1017,18 @@ class PI05Policy(PreTrainedPolicy):
 
             if remap_count > 0:
                 print(f"Remapped {remap_count} state dict keys")
+
+            # Hugging Face safetensors intentionally stores one copy of tied
+            # PaliGemma input/output embeddings.  PyTorch's strict state dict
+            # still lists both names, so materialize the known alias before
+            # loading.  No other missing key is tolerated.
+            tied_aliases = {
+                "model.paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight":
+                    "model.paligemma_with_expert.paligemma.lm_head.weight",
+            }
+            for tied_key, stored_key in tied_aliases.items():
+                if tied_key not in remapped_state_dict and stored_key in remapped_state_dict:
+                    remapped_state_dict[tied_key] = remapped_state_dict[stored_key]
 
             # Load the remapped state dict into the model
             missing_keys, unexpected_keys = model.load_state_dict(remapped_state_dict, strict=strict)
@@ -1016,7 +1057,9 @@ class PI05Policy(PreTrainedPolicy):
                 print("All keys loaded successfully!")
 
         except Exception as e:
-            print(f"Warning: Could not remap state dict keys: {e}")
+            raise RuntimeError(
+                f"PI0.5 strict checkpoint load failed for {pretrained_name_or_path}: {e}"
+            ) from e
 
         return model
 

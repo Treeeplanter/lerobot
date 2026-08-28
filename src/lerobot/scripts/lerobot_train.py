@@ -13,6 +13,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import json
 import logging
 import time
 from contextlib import nullcontext
@@ -94,13 +95,17 @@ def update_policy(
     # Use accelerator's backward method
     accelerator.backward(loss)
 
-    # Clip gradients if specified
-    if grad_clip_norm > 0:
-        grad_norm = accelerator.clip_grad_norm_(policy.parameters(), grad_clip_norm)
+    # Gradients are complete only on the final micro-batch of an accumulation
+    # window. Accelerate makes optimizer.step()/zero_grad() no-ops before then.
+    if accelerator.sync_gradients:
+        if grad_clip_norm > 0:
+            grad_norm = accelerator.clip_grad_norm_(policy.parameters(), grad_clip_norm)
+        else:
+            grad_norm = torch.nn.utils.clip_grad_norm_(
+                policy.parameters(), float("inf"), error_if_nonfinite=False
+            )
     else:
-        grad_norm = torch.nn.utils.clip_grad_norm_(
-            policy.parameters(), float("inf"), error_if_nonfinite=False
-        )
+        grad_norm = torch.zeros((), device=accelerator.device)
 
     # Optimizer step
     with lock if lock is not None else nullcontext():
@@ -113,7 +118,9 @@ def update_policy(
         lr_scheduler.step()
 
     # Update internal buffers if policy has update method
-    if has_method(accelerator.unwrap_model(policy, keep_fp32_wrapper=True), "update"):
+    if accelerator.sync_gradients and has_method(
+        accelerator.unwrap_model(policy, keep_fp32_wrapper=True), "update"
+    ):
         accelerator.unwrap_model(policy, keep_fp32_wrapper=True).update()
 
     train_metrics.loss = loss.item()
@@ -150,7 +157,17 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
         from accelerate.utils import DistributedDataParallelKwargs
 
         ddp_kwargs = DistributedDataParallelKwargs(find_unused_parameters=True)
-        accelerator = Accelerator(step_scheduler_with_optimizer=False, kwargs_handlers=[ddp_kwargs])
+        accelerator = Accelerator(
+            gradient_accumulation_steps=cfg.gradient_accumulation_steps,
+            step_scheduler_with_optimizer=False,
+            kwargs_handlers=[ddp_kwargs],
+        )
+    elif int(accelerator.gradient_accumulation_steps) != int(
+        cfg.gradient_accumulation_steps
+    ):
+        raise ValueError(
+            "provided Accelerator gradient accumulation differs from training config"
+        )
 
     init_logging(accelerator=accelerator)
 
@@ -175,6 +192,13 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
 
     # Use accelerator's device
     device = accelerator.device
+    if device.type == "cuda":
+        # A generic ``cuda`` policy device is ambiguous when a launcher exposes
+        # a non-zero physical GPU subset.  Pin the process before policy
+        # construction so every rank allocates and loads on its local device.
+        if device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        torch.cuda.set_device(device)
     torch.backends.cudnn.benchmark = True
     torch.backends.cuda.matmul.allow_tf32 = True
 
@@ -200,11 +224,23 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
 
     if is_main_process:
         logging.info("Creating policy")
-    policy = make_policy(
-        cfg=cfg.policy,
-        ds_meta=dataset.meta,
-        rename_map=cfg.rename_map,
-    )
+    configured_policy_device = cfg.policy.device
+    cfg.policy.device = str(device)
+    try:
+        policy = make_policy(
+            cfg=cfg.policy,
+            ds_meta=dataset.meta,
+            rename_map=cfg.rename_map,
+        )
+    finally:
+        # Keep the serialized pretrained config portable while retaining the
+        # already materialized rank-local module placement.
+        cfg.policy.device = configured_policy_device or device.type
+    parameter_device = next(policy.parameters()).device
+    if parameter_device != device:
+        raise RuntimeError(
+            f"policy materialized on {parameter_device}, expected rank device {device}"
+        )
 
     # Wait for all processes to finish policy creation before continuing
     accelerator.wait_for_everyone()
@@ -212,29 +248,37 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
     # Create processors - only provide dataset_stats if not resuming from saved processors
     processor_kwargs = {}
     postprocessor_kwargs = {}
-    if (cfg.policy.pretrained_path and not cfg.resume) or not cfg.policy.pretrained_path:
+    if (
+        not cfg.freeze_pretrained_processor_stats
+        and ((cfg.policy.pretrained_path and not cfg.resume) or not cfg.policy.pretrained_path)
+    ):
         # Only provide dataset_stats when not resuming from saved processor state
         processor_kwargs["dataset_stats"] = dataset.meta.stats
 
     if cfg.policy.pretrained_path is not None:
         processor_kwargs["preprocessor_overrides"] = {
             "device_processor": {"device": device.type},
-            "normalizer_processor": {
-                "stats": dataset.meta.stats,
-                "features": {**policy.config.input_features, **policy.config.output_features},
-                "norm_map": policy.config.normalization_mapping,
-            },
         }
         processor_kwargs["preprocessor_overrides"]["rename_observations_processor"] = {
             "rename_map": cfg.rename_map
         }
-        postprocessor_kwargs["postprocessor_overrides"] = {
-            "unnormalizer_processor": {
+        if cfg.tokenizer_path is not None:
+            processor_kwargs["preprocessor_overrides"]["tokenizer_processor"] = {
+                "tokenizer_name": str(cfg.tokenizer_path),
+            }
+        if not cfg.freeze_pretrained_processor_stats:
+            processor_kwargs["preprocessor_overrides"]["normalizer_processor"] = {
                 "stats": dataset.meta.stats,
-                "features": policy.config.output_features,
+                "features": {**policy.config.input_features, **policy.config.output_features},
                 "norm_map": policy.config.normalization_mapping,
-            },
-        }
+            }
+            postprocessor_kwargs["postprocessor_overrides"] = {
+                "unnormalizer_processor": {
+                    "stats": dataset.meta.stats,
+                    "features": policy.config.output_features,
+                    "norm_map": policy.config.normalization_mapping,
+                },
+            }
 
     preprocessor, postprocessor = make_pre_post_processors(
         policy_cfg=cfg.policy,
@@ -265,13 +309,44 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
         logging.info(f"{dataset.num_frames=} ({format_big_number(dataset.num_frames)})")
         logging.info(f"{dataset.num_episodes=}")
         num_processes = accelerator.num_processes
-        effective_bs = cfg.batch_size * num_processes
-        logging.info(f"Effective batch size: {cfg.batch_size} x {num_processes} = {effective_bs}")
+        effective_bs = (
+            cfg.batch_size * num_processes * cfg.gradient_accumulation_steps
+        )
+        logging.info(
+            "Effective batch size: %s x %s x accumulation %s = %s",
+            cfg.batch_size,
+            num_processes,
+            cfg.gradient_accumulation_steps,
+            effective_bs,
+        )
         logging.info(f"{num_learnable_params=} ({format_big_number(num_learnable_params)})")
         logging.info(f"{num_total_params=} ({format_big_number(num_total_params)})")
 
     # create dataloader for offline training
-    if hasattr(cfg.policy, "drop_n_last_frames"):
+    if cfg.source_sampler_manifest is not None:
+        from mode_gate.training import SourceAwareSampler
+
+        source_spec = json.loads(
+            cfg.source_sampler_manifest.read_text(encoding="utf-8")
+        )
+        sampler = SourceAwareSampler(
+            new_indices=source_spec["new_indices"],
+            old_ticket_indices=source_spec.get("old_ticket_indices", {}),
+            replay_indices=source_spec["replay_indices"],
+            num_samples=(
+                cfg.steps
+                * cfg.batch_size
+                * max(1, accelerator.num_processes)
+                * cfg.gradient_accumulation_steps
+            ),
+            seed=int(cfg.seed or 0),
+        )
+        if min(sampler.indices).item() < 0 or max(sampler.indices).item() >= len(dataset):
+            raise ValueError(
+                "source sampler manifest contains an out-of-range dataset index"
+            )
+        shuffle = False
+    elif hasattr(cfg.policy, "drop_n_last_frames"):
         shuffle = False
         sampler = EpisodeAwareSampler(
             dataset.meta.episodes["dataset_from_index"],
@@ -313,7 +388,11 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
     }
 
     # Use effective batch size for proper epoch calculation in distributed training
-    effective_batch_size = cfg.batch_size * accelerator.num_processes
+    effective_batch_size = (
+        cfg.batch_size
+        * accelerator.num_processes
+        * cfg.gradient_accumulation_steps
+    )
     train_tracker = MetricsTracker(
         effective_batch_size,
         dataset.num_frames,
@@ -327,56 +406,23 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
         logging.info("Start offline training on a fixed dataset")
 
     for _ in range(step, cfg.steps):
-        start_time = time.perf_counter()
-        batch = next(dl_iter)
+        output_dict = {}
+        for _micro_step in range(cfg.gradient_accumulation_steps):
+            start_time = time.perf_counter()
+            batch = next(dl_iter)
+            batch = preprocessor(batch)
+            train_tracker.dataloading_s = time.perf_counter() - start_time
 
-        # visualize the batch, save the images
-        # import numpy as np
-        # from PIL import Image
-        # if is_main_process:
-        #     img = batch["observation.images.left_camera"][0, 0]
-        #     print(f"Before preprocessor - left: min={img.min().item():.4f}, max={img.max().item():.4f}")
-        #     img = img.cpu().numpy()
-        #     img = img.transpose(1, 2, 0)*255
-        #     img = img.astype(np.uint8)
-        #     img = Image.fromarray(img)
-        #     img.save("left_camera.png")
-        #     img = batch["observation.images.right_camera"][0, 0]
-        #     print(f"Before preprocessor - right: min={img.min().item():.4f}, max={img.max().item():.4f}")
-        #     img = img.cpu().numpy()
-        #     img = img.transpose(1, 2, 0)*255
-        #     img = img.astype(np.uint8)
-        #     img = Image.fromarray(img)
-        #     img.save("right_camera.png")
-        #     img = batch["observation.images.hand_camera"][0, 0]
-        #     print(f"Before preprocessor - hand: min={img.min().item():.4f}, max={img.max().item():.4f}")    
-        #     img = img.cpu().numpy()
-        #     img = img.transpose(1, 2, 0)*255
-        #     img = img.astype(np.uint8)
-        #     img = Image.fromarray(img)
-        #     img.save("hand_camera.png")
-
-        batch = preprocessor(batch)
-
-        # if is_main_process:
-        #     img = batch["observation.images.left_camera"][0, 0]
-        #     print(f"After preprocessor - left: min={img.min().item():.4f}, max={img.max().item():.4f}")
-        #     img = batch["observation.images.right_camera"][0, 0]
-        #     print(f"After preprocessor - right: min={img.min().item():.4f}, max={img.max().item():.4f}")
-        #     img = batch["observation.images.hand_camera"][0, 0]
-        #     print(f"After preprocessor - hand: min={img.min().item():.4f}, max={img.max().item():.4f}")    
-
-        train_tracker.dataloading_s = time.perf_counter() - start_time
-
-        train_tracker, output_dict = update_policy(
-            train_tracker,
-            policy,
-            batch,
-            optimizer,
-            cfg.optimizer.grad_clip_norm,
-            accelerator=accelerator,
-            lr_scheduler=lr_scheduler,
-        )
+            with accelerator.accumulate(policy):
+                train_tracker, output_dict = update_policy(
+                    train_tracker,
+                    policy,
+                    batch,
+                    optimizer,
+                    cfg.optimizer.grad_clip_norm,
+                    accelerator=accelerator,
+                    lr_scheduler=lr_scheduler,
+                )
 
         # Note: eval and checkpoint happens *after* the `step`th training update has completed, so we
         # increment `step` here.
@@ -404,8 +450,8 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
                     step=step,
                     cfg=cfg,
                     policy=accelerator.unwrap_model(policy),
-                    optimizer=optimizer,
-                    scheduler=lr_scheduler,
+                    optimizer=None if cfg.save_final_params_only else optimizer,
+                    scheduler=None if cfg.save_final_params_only else lr_scheduler,
                     preprocessor=preprocessor,
                     postprocessor=postprocessor,
                 )
