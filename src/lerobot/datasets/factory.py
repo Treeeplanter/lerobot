@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import logging
+from pathlib import Path
 from pprint import pformat
 
 import torch
@@ -136,9 +137,20 @@ def make_dataset(cfg: TrainPipelineConfig) -> LeRobotDataset | MultiLeRobotDatas
         skipped_repo_ids = []
         for repo_id in tqdm(repo_ids, desc="Processing datasets metadata"):
             try:
+                # ``MultiLeRobotDataset`` treats ``root`` as a catalog and
+                # opens each dataset under ``root / repo_id``.  Metadata must
+                # use the same path.  Passing the catalog root directly makes
+                # LeRobot miss local ``meta/info.json`` and query the Hub,
+                # which incorrectly filters every local dataset in offline
+                # training.
+                metadata_root = (
+                    Path(cfg.dataset.root) / repo_id
+                    if cfg.dataset.root is not None
+                    else None
+                )
                 ds_meta = LeRobotDatasetMetadata(
                     repo_id, 
-                    root=cfg.dataset.root, 
+                    root=metadata_root,
                     revision=cfg.dataset.revision,
                 )
                 delta_timestamps = resolve_delta_timestamps(cfg.policy, ds_meta)
