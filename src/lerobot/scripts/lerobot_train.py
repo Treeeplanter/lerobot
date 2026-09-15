@@ -340,6 +340,8 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
                 * cfg.gradient_accumulation_steps
             ),
             seed=int(cfg.seed or 0),
+            start_index=(step * cfg.batch_size * max(1, accelerator.num_processes)
+                         * cfg.gradient_accumulation_steps),
         )
         if min(sampler.indices).item() < 0 or max(sampler.indices).item() >= len(dataset):
             raise ValueError(
@@ -368,6 +370,9 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
         pin_memory=device.type == "cuda",
         drop_last=False,
         prefetch_factor=2 if cfg.num_workers > 0 else None,
+        # Loader startup must not advance the restored policy RNG on resume.
+        generator=(torch.Generator().manual_seed(int(cfg.seed or 0))
+                   if cfg.source_sampler_manifest is not None else None),
     )
 
     # Prepare everything with accelerator
@@ -445,7 +450,12 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
             if is_main_process:
                 logging.info(f"Checkpoint policy after step {step}")
                 checkpoint_dir = get_step_checkpoint_dir(cfg.output_dir, cfg.steps, step)
-                save_checkpoint(
+                checkpoint_writer = save_checkpoint
+                if cfg.source_sampler_manifest is not None and not cfg.save_final_params_only:
+                    from functools import partial
+                    from mode_gate.coft_recovery import save_coft_checkpoint
+                    checkpoint_writer = partial(save_coft_checkpoint, save_fn=save_checkpoint)
+                checkpoint_writer(
                     checkpoint_dir=checkpoint_dir,
                     step=step,
                     cfg=cfg,
